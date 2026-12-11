@@ -29,4 +29,6 @@ return [
     'run_dir' => storage_path('app/agent-runs'),
     'stream_poll_ms' => 400,
     'stream_max_seconds' => (int) env('AGENT_API_STREAM_MAX', 900),
+    'webhook_secret' => env('AGENT_API_WEBHOOK_SECRET', ''),
+    'webhook_timeout' => (int) env('AGENT_API_WEBHOOK_TIMEOUT', 15),
 ];

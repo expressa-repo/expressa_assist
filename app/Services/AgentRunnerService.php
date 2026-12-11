@@ -4,6 +4,8 @@ namespace App\Services;
 
 use App\Models\AgentApiToken;
 use App\Models\AgentRun;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Str;
 use RuntimeException;
 use Symfony\Component\HttpFoundation\StreamedResponse;
@@ -13,7 +15,7 @@ class AgentRunnerService
     /**
      * Mulai satu run agen Hermes di project yang diizinkan (detached, output ke file).
      *
-     * @param  array{project:string, prompt:string, session_id?:?string, profile?:?string, max_turns?:?int, run_budget?:?int}  $input
+     * @param  array{project:string, prompt:string, session_id?:?string, profile?:?string, max_turns?:?int, run_budget?:?int, callback_url?:?string, metadata?:?array}  $input
      */
     public function start(AgentApiToken $token, array $input): AgentRun
     {
@@ -35,6 +37,20 @@ class AgentRunnerService
             throw new RuntimeException('Prompt wajib diisi (maks 8000 karakter).', 422);
         }
 
+        $callbackUrl = $input['callback_url'] ?? null;
+        if (is_string($callbackUrl) && $callbackUrl !== '') {
+            if (filter_var($callbackUrl, FILTER_VALIDATE_URL) === false || ! str_starts_with($callbackUrl, 'https://')) {
+                throw new RuntimeException('callback_url harus URL https yang valid.', 422);
+            }
+        } else {
+            $callbackUrl = null;
+        }
+
+        $metadata = $input['metadata'] ?? null;
+        if (is_array($metadata) && count($metadata) > 50) {
+            throw new RuntimeException('metadata terlalu besar (maks 50 key).', 422);
+        }
+
         $profile = (string) ($input['profile'] ?? config('agent_api.default_profile', 'default'));
         $sessionId = ! empty($input['session_id']) ? (string) $input['session_id'] : null;
         $maxTurns = (int) ($input['max_turns'] ?? config('agent_api.max_turns', 12));
@@ -52,6 +68,8 @@ class AgentRunnerService
             'session_id' => $sessionId,
             'prompt' => $prompt,
             'status' => 'running',
+            'callback_url' => $callbackUrl,
+            'metadata' => is_array($metadata) ? $metadata : null,
         ]);
 
         $outputFile = $runDir.'/run-'.$run->id.'-'.Str::random(6).'.ndjson';
@@ -91,7 +109,6 @@ class AgentRunnerService
         );
 
         $pid = (int) trim((string) shell_exec($command));
-        $run->forceFill(['session_id' => $sessionId ?: null])->save();
 
         if ($pid <= 0) {
             $run->forceFill(['status' => 'failed', 'output_excerpt' => 'Gagal menjalankan proses agen.'])->save();
@@ -102,7 +119,7 @@ class AgentRunnerService
     }
 
     /**
-     * Stream output proses sebagai Server-Sent Events sampai selesai.
+     * Stream output proses sebagai SSE terstruktur (status/tool_call/tool_result/delta/done/error).
      */
     public function stream(AgentRun $run): StreamedResponse
     {
@@ -115,11 +132,9 @@ class AgentRunnerService
             $started = microtime(true);
             $offset = 0;
             $buffer = '';
+            $state = ['session_id' => $run->session_id, 'files' => [], 'turns' => 0, 'response' => ''];
 
-            echo "event: start\n";
-            echo 'data: '.json_encode(['run_id' => $run->id, 'project' => $run->project, 'profile' => $run->profile])."\n\n";
-            @ob_flush();
-            flush();
+            $this->sse('start', ['run_id' => $run->id, 'project' => $run->project, 'profile' => $run->profile]);
 
             while (true) {
                 if (is_file($file)) {
@@ -132,43 +147,40 @@ class AgentRunnerService
                         $buffer .= $chunk;
 
                         while (($pos = strpos($buffer, "\n")) !== false) {
-                            $line = substr($buffer, 0, $pos);
+                            $line = trim(substr($buffer, 0, $pos));
                             $buffer = substr($buffer, $pos + 1);
-                            $trimmed = trim($line);
 
-                            if ($trimmed === '') {
+                            if ($line === '' || $line === '__AGENT_DONE__') {
                                 continue;
                             }
 
-                            if (str_starts_with($trimmed, '__AGENT_EXIT__:')) {
-                                $code = (int) substr($trimmed, strlen('__AGENT_EXIT__:'));
-                                $this->finish($run, $code, $file);
+                            if (str_starts_with($line, '__AGENT_EXIT__:')) {
+                                $code = (int) substr($line, strlen('__AGENT_EXIT__:'));
+                                $this->finish($run, $code, $file, $state);
 
-                                echo "event: done\n";
-                                echo 'data: '.json_encode(['run_id' => $run->id, 'exit_code' => $code])."\n\n";
-                                @ob_flush();
-                                flush();
+                                $this->sse('done', [
+                                    'run_id' => $run->id,
+                                    'session_id' => $state['session_id'],
+                                    'status' => $code === 0 ? 'completed' : 'failed',
+                                    'exit_code' => $code,
+                                    'response' => $state['response'],
+                                    'turns_used' => $state['turns'],
+                                    'files_changed' => array_values(array_unique($state['files'])),
+                                ]);
 
                                 return;
                             }
 
-                            if ($trimmed === '__AGENT_DONE__') {
-                                continue;
+                            foreach ($this->mapEvent($line, $state) as [$event, $payload]) {
+                                $this->sse($event, $payload);
                             }
-
-                            echo "data: {$trimmed}\n\n";
-                            @ob_flush();
-                            flush();
                         }
                     }
                 }
 
                 if ((microtime(true) - $started) > $maxSeconds) {
-                    $this->finish($run, null, $file, 'timeout');
-                    echo "event: done\n";
-                    echo 'data: '.json_encode(['run_id' => $run->id, 'exit_code' => null, 'reason' => 'stream_timeout'])."\n\n";
-                    @ob_flush();
-                    flush();
+                    $this->finish($run, null, $file, $state, 'timeout');
+                    $this->sse('error', ['run_id' => $run->id, 'status' => 'failed', 'error' => 'stream_timeout']);
 
                     return;
                 }
@@ -183,6 +195,96 @@ class AgentRunnerService
         ]);
     }
 
+    /**
+     * Terjemahkan satu baris stream-json Hermes menjadi event SSE terstandar.
+     *
+     * @param  array<string, mixed>  $state
+     * @return array<int, array{0:string, 1:array<string, mixed>}>
+     */
+    protected function mapEvent(string $line, array &$state): array
+    {
+        $data = json_decode($line, true);
+        if (! is_array($data)) {
+            return [['delta', ['delta' => $line]]];
+        }
+
+        $type = (string) ($data['type'] ?? '');
+
+        if ($type === 'system') {
+            if (! empty($data['session_id'])) {
+                $state['session_id'] = (string) $data['session_id'];
+            }
+
+            return [['status', [
+                'status' => 'running',
+                'session_id' => $state['session_id'],
+                'model' => $data['model'] ?? null,
+                'turn' => 1,
+            ]]];
+        }
+
+        if ($type === 'tool_use') {
+            $state['turns']++;
+            $input = is_array($data['input'] ?? null) ? $data['input'] : [];
+            $path = (string) ($input['path'] ?? $input['file_path'] ?? '');
+            $command = (string) ($input['command'] ?? '');
+
+            if ($path !== '' && preg_match('/edit|write|patch|create/i', (string) ($data['name'] ?? '')) === 1) {
+                $state['files'][] = $path;
+            }
+
+            return [['tool_call', [
+                'tool' => $data['name'] ?? 'tool',
+                'path' => $path !== '' ? $path : null,
+                'command' => $command !== '' ? $command : null,
+            ]]];
+        }
+
+        if ($type === 'tool_result') {
+            $output = $data['output'] ?? '';
+            $ok = ! (bool) ($data['is_error'] ?? false);
+
+            return [['tool_result', [
+                'tool' => $data['name'] ?? 'tool',
+                'ok' => $ok,
+                'output' => is_string($output) ? mb_substr($output, 0, 2000) : $output,
+                'duration_ms' => $data['duration_ms'] ?? null,
+            ]]];
+        }
+
+        if ($type === 'text') {
+            $text = (string) ($data['text'] ?? '');
+            $state['response'] .= $text;
+
+            return $text === '' ? [] : [['delta', ['delta' => $text]]];
+        }
+
+        if ($type === 'result') {
+            $state['response'] = (string) ($data['text'] ?? $state['response']);
+            if (! empty($data['session_id'])) {
+                $state['session_id'] = (string) $data['session_id'];
+            }
+
+            return [['status', ['status' => 'finishing', 'turns_used' => $state['turns']]]];
+        }
+
+        if ($type === 'error') {
+            return [['error', ['status' => 'failed', 'error' => (string) ($data['message'] ?? 'agent_error')]]];
+        }
+
+        return [];
+    }
+
+    /**
+     * @param  array<string, mixed>  $payload
+     */
+    protected function sse(string $event, array $payload): void
+    {
+        echo "event: {$event}\n";
+        echo 'data: '.json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)."\n\n";
+        @ob_flush();
+        flush();
+    }
 
     /**
      * Sinkronkan status run dari file output (dipanggil saat polling status).
@@ -200,7 +302,8 @@ class AgentRunnerService
 
         $content = (string) file_get_contents($file);
         if (preg_match('/__AGENT_EXIT__:(-?\d+)/', $content, $m) === 1) {
-            $this->finish($run, (int) $m[1], $file);
+            $state = $this->deriveState($content);
+            $this->finish($run, (int) $m[1], $file, $state);
 
             return $run->refresh();
         }
@@ -208,20 +311,85 @@ class AgentRunnerService
         return $run;
     }
 
-    public function finish(AgentRun $run, ?int $exitCode, string $file, string $status = ''): void
+    /**
+     * @return array{session_id:?string, files:array<int,string>, turns:int, response:string}
+     */
+    protected function deriveState(string $content): array
+    {
+        $state = ['session_id' => null, 'files' => [], 'turns' => 0, 'response' => ''];
+
+        foreach (preg_split('/\R/', $content) ?: [] as $line) {
+            if ($line === '' || str_starts_with($line, '__AGENT')) {
+                continue;
+            }
+            $this->mapEvent($line, $state);
+        }
+
+        return $state;
+    }
+
+    /**
+     * @param  array<string, mixed>  $state
+     */
+    public function finish(AgentRun $run, ?int $exitCode, string $file, array $state = [], string $status = ''): void
     {
         $excerpt = '';
         if (is_file($file)) {
-            $content = (string) file_get_contents($file);
-            $excerpt = mb_substr($content, -4000);
+            $excerpt = mb_substr((string) file_get_contents($file), -4000);
         }
 
         $run->forceFill([
             'status' => $status !== '' ? $status : ($exitCode === 0 ? 'completed' : 'failed'),
             'exit_code' => $exitCode,
+            'session_id' => $state['session_id'] ?? $run->session_id,
+            'files_changed' => array_values(array_unique($state['files'] ?? [])),
+            'turns_used' => $state['turns'] ?? null,
             'duration_ms' => $run->created_at ? (int) abs($run->created_at->diffInMilliseconds(now())) : null,
             'output_excerpt' => $excerpt,
             'finished_at' => now(),
         ])->save();
+
+        $this->sendWebhook($run->refresh(), $run->status === 'completed' ? 'run.completed' : 'run.failed');
+    }
+
+    public function sendWebhook(AgentRun $run, string $event): void
+    {
+        if (empty($run->callback_url) || $run->webhook_sent_at !== null) {
+            return;
+        }
+
+        $payload = [
+            'event' => $event,
+            'run_id' => $run->id,
+            'session_id' => $run->session_id,
+            'project' => $run->project,
+            'status' => $run->status,
+            'turns_used' => $run->turns_used,
+            'response' => mb_substr((string) ($run->output_excerpt ?? ''), -4000),
+            'files_changed' => $run->files_changed ?? [],
+            'error' => $run->status === 'failed' ? 'agent_run_failed' : null,
+            'metadata' => $run->metadata ?? (object) [],
+            'finished_at' => $run->finished_at?->toIso8601String(),
+        ];
+
+        $body = (string) json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        $secret = (string) config('agent_api.webhook_secret', '');
+        $signature = $secret !== '' ? hash_hmac('sha256', $body, $secret) : '';
+
+        $headers = ['X-Hermes-Event' => $event];
+        if ($signature !== '') {
+            $headers['X-Hermes-Signature'] = 'sha256='.$signature;
+        }
+
+        try {
+            Http::timeout((int) config('agent_api.webhook_timeout', 15))
+                ->withHeaders($headers)
+                ->withBody($body, 'application/json')
+                ->post((string) $run->callback_url);
+
+            $run->forceFill(['webhook_sent_at' => now()])->save();
+        } catch (\Throwable $e) {
+            Log::warning('Agent webhook gagal: '.$e->getMessage(), ['run_id' => $run->id]);
+        }
     }
 }

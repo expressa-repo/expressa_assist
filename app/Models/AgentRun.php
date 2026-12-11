@@ -11,6 +11,7 @@ class AgentRun extends Model
     protected $fillable = [
         'token_id', 'project', 'profile', 'session_id', 'prompt', 'status',
         'exit_code', 'duration_ms', 'output_file', 'output_excerpt', 'finished_at',
+        'callback_url', 'metadata', 'files_changed', 'turns_used', 'webhook_sent_at',
     ];
 
     protected function casts(): array
@@ -19,6 +20,10 @@ class AgentRun extends Model
             'finished_at' => 'datetime',
             'exit_code' => 'integer',
             'duration_ms' => 'integer',
+            'metadata' => 'array',
+            'files_changed' => 'array',
+            'turns_used' => 'integer',
+            'webhook_sent_at' => 'datetime',
         ];
     }
 }

@@ -29,6 +29,8 @@ class AgentApiController extends Controller
             'profile' => ['nullable', 'string', 'max:40'],
             'max_turns' => ['nullable', 'integer', 'min:1', 'max:60'],
             'run_budget' => ['nullable', 'integer', 'min:30', 'max:3600'],
+            'callback_url' => ['nullable', 'url', 'max:500'],
+            'metadata' => ['nullable', 'array'],
         ]);
 
         /** @var AgentApiToken $token */
@@ -45,9 +47,10 @@ class AgentApiController extends Controller
 
         return response()->json([
             'run_id' => $run->id,
+            'session_id' => $run->session_id,
+            'status' => 'running',
             'project' => $run->project,
             'profile' => $run->profile,
-            'session_id' => $run->session_id,
             'stream_url' => url("/api/v1/agent/stream/{$run->id}"),
             'status_url' => url("/api/v1/agent/runs/{$run->id}"),
         ], 202);
@@ -82,10 +85,14 @@ class AgentApiController extends Controller
 
         return response()->json([
             'run_id' => $agentRun->id,
+            'session_id' => $agentRun->session_id,
             'project' => $agentRun->project,
             'profile' => $agentRun->profile,
             'status' => $agentRun->status,
             'exit_code' => $agentRun->exit_code,
+            'turns_used' => $agentRun->turns_used,
+            'files_changed' => $agentRun->files_changed ?? [],
+            'metadata' => $agentRun->metadata ?? (object) [],
             'duration_ms' => $agentRun->duration_ms,
             'finished_at' => $agentRun->finished_at?->toIso8601String(),
         ]);
@@ -117,5 +124,34 @@ class AgentApiController extends Controller
             ],
             'projects' => $projects,
         ]);
+    }
+
+    /**
+     * POST /api/v1/agent/runs/{run}/approve
+     * Placeholder kontrak: keputusan approval hard-gate (fase berikutnya).
+     */
+    public function approve(Request $request, int $run): JsonResponse
+    {
+        /** @var AgentApiToken $token */
+        $token = $request->attributes->get('agent_token');
+        $agentRun = AgentRun::query()->where('id', $run)->where('token_id', $token->id)->first();
+
+        if ($agentRun === null) {
+            return response()->json(['error' => 'run_not_found'], 404);
+        }
+
+        $payload = $request->validate([
+            'approval_id' => ['nullable', 'string', 'max:80'],
+            'decision' => ['required', 'in:approve,reject'],
+            'reason' => ['nullable', 'string', 'max:500'],
+        ]);
+
+        return response()->json([
+            'run_id' => $agentRun->id,
+            'approval_id' => $payload['approval_id'] ?? null,
+            'decision' => $payload['decision'],
+            'applied' => false,
+            'message' => 'Hard approval gate belum aktif pada run ini (fase 2: plugin pre-tool hook).',
+        ], 501);
     }
 }

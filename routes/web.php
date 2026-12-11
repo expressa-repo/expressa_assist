@@ -180,6 +180,7 @@ Route::prefix('api/v1/agent')
         Route::post('/chat', [AgentApiController::class, 'chat'])->name('api.agent.chat');
         Route::get('/stream/{run}', [AgentApiController::class, 'stream'])->name('api.agent.stream');
         Route::get('/runs/{run}', [AgentApiController::class, 'runStatus'])->name('api.agent.run');
+        Route::post('/runs/{run}/approve', [AgentApiController::class, 'approve'])->name('api.agent.approve');
         Route::get('/health', [AgentApiController::class, 'health'])->name('api.agent.health');
     });
 
