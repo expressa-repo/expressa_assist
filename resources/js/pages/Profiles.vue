@@ -1,10 +1,22 @@
 <script setup>
-import { ref } from 'vue';
+import { computed, ref } from 'vue';
 import { Head, Link, useForm, router } from '@inertiajs/vue3';
 import AppLayout from '../layouts/AppLayout.vue';
 
 const props = defineProps({
     profiles: Array,
+    models: { type: Array, default: () => [] },
+});
+
+const manualModel = ref('');
+
+const modelGroups = computed(() => {
+    const groups = {};
+    (props.models || []).forEach((m) => {
+        const provider = m.provider || 'lainnya';
+        (groups[provider] = groups[provider] || []).push(m);
+    });
+    return groups;
 });
 
 const showCreateModal = ref(false);
@@ -250,11 +262,22 @@ const deleteProfile = (name) => {
                             v-model="createForm.model_default"
                             class="w-full px-3.5 py-2.5 rounded-xl font-mono bg-gray-50 dark:bg-[#151b2e] border border-gray-200 dark:border-gray-700 text-gray-900 dark:text-white focus:outline-none focus:border-[#435ebe]"
                         >
-                            <option value="gemini-flash-lite-latest">gemini-flash-lite-latest (Fast & Cepat)</option>
-                            <option value="gemini-2.5-flash">gemini-2.5-flash</option>
-                            <option value="gemini-2.5-pro">gemini-2.5-pro (Deep Reasoning & Architecture)</option>
-                            <option value="llama-3.3-70b-versatile">llama-3.3-70b-versatile (Groq)</option>
+                            <option value="">— ikuti default Hermes —</option>
+                            <optgroup v-for="(items, provider) in modelGroups" :key="provider" :label="provider">
+                                <option v-for="m in items" :key="m.model_key" :value="m.model_key">{{ m.model_key }}</option>
+                            </optgroup>
                         </select>
+
+                        <input
+                            v-model="manualModel"
+                            type="text"
+                            placeholder="Atau ketik model manual, mis. deepseek-ai/DeepSeek-V4.1-Flash-1017"
+                            @input="createForm.model_default = manualModel"
+                            class="w-full mt-2 px-3.5 py-2 rounded-xl font-mono text-xs bg-gray-50 dark:bg-[#151b2e] border border-gray-200 dark:border-gray-700 text-gray-900 dark:text-white focus:outline-none focus:border-[#435ebe]"
+                        />
+                        <p class="text-[11px] text-gray-500 dark:text-slate-400">
+                            {{ (props.models || []).length }} model tersedia dari Hermes (config.yaml). Default: {{ createForm.model_default || 'inherit' }}
+                        </p>
                     </div>
 
                     <!-- Initial SOUL Prompt -->

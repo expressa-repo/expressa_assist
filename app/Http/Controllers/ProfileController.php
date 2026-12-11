@@ -21,7 +21,13 @@ class ProfileController extends Controller
     public function index()
     {
         $profiles = $this->hermes->getProfiles();
-        return Inertia::render('Profiles', compact('profiles'));
+        $models = \App\Models\AiModel::query()
+            ->where('is_active', true)
+            ->orderBy('provider')
+            ->orderBy('model_key')
+            ->get(['model_key', 'provider', 'name']);
+
+        return Inertia::render('Profiles', compact('profiles', 'models'));
     }
 
     public function store(Request $request)
@@ -109,7 +115,13 @@ class ProfileController extends Controller
             return redirect()->route('profiles.index')->with('error', "Profil {$name} tidak ditemukan.");
         }
 
-        return Inertia::render('ProfileEdit', compact('profile'));
+        $models = \App\Models\AiModel::query()
+            ->where('is_active', true)
+            ->orderBy('provider')
+            ->orderBy('model_key')
+            ->get(['model_key', 'provider', 'name']);
+
+        return Inertia::render('ProfileEdit', compact('profile', 'models'));
     }
 
     public function update(Request $request, string $name)

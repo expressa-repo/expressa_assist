@@ -3,6 +3,7 @@ import { Head, Link, useForm } from '@inertiajs/vue3';
 import AppLayout from '../layouts/AppLayout.vue';
 
 const props = defineProps({
+    models: { type: Array, default: () => [] },
     profile: Object,
 });
 
@@ -43,9 +44,13 @@ const submit = () => {
                             <input
                                 v-model="form.model_default"
                                 type="text"
+                                list="hermesModels"
                                 placeholder="Kosongkan jika mengikuti default Expressa Assist"
                                 class="w-full bg-gray-50 dark:bg-[#161622] border border-gray-300 dark:border-gray-700 rounded-xl px-4 py-2.5 text-sm font-mono text-gray-900 dark:text-white focus:border-[#435ebe] outline-none"
                             />
+                            <datalist id="hermesModels">
+                                <option v-for="m in (props.models || [])" :key="m.model_key" :value="m.model_key">{{ m.provider }}</option>
+                            </datalist>
                         </div>
 
                         <div>
