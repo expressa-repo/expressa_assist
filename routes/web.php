@@ -23,6 +23,8 @@ use App\Http\Controllers\ChatController;
 use App\Http\Controllers\FileController;
 use App\Http\Controllers\DocController;
 use App\Http\Controllers\AuthController;
+use App\Http\Controllers\AgentTokenController;
+use App\Http\Controllers\Api\AgentApiController;
 use App\Http\Controllers\MenuManagementController;
 use App\Http\Controllers\AgentManagementController;
 
@@ -43,6 +45,11 @@ Route::middleware(['auth'])->group(function () {
     Route::get('/chat', [ChatController::class, 'index'])->name('chat.index');
     Route::post('/api/chat/send', [ChatController::class, 'send'])->name('chat.send');
     Route::get('/api/chat/sessions/{id}', [ChatController::class, 'getSessionMessages'])->name('chat.session.messages');
+
+    // 1b. Agent API Tokens (akses agen untuk aplikasi eksternal)
+    Route::get('/settings/agent-tokens', [AgentTokenController::class, 'index'])->name('agent-tokens.index');
+    Route::post('/settings/agent-tokens', [AgentTokenController::class, 'store'])->name('agent-tokens.store');
+    Route::delete('/settings/agent-tokens/{token}', [AgentTokenController::class, 'revoke'])->name('agent-tokens.revoke');
     Route::get('/sessions', [SessionsController::class, 'index'])->name('sessions.index');
     Route::get('/sessions/{id}', [SessionsController::class, 'show'])->name('sessions.show');
     Route::get('/files', [FileController::class, 'index'])->name('files.index');
@@ -163,6 +170,18 @@ Route::middleware(['auth'])->group(function () {
         Route::post('/api/pairing/revoke', [PairingController::class, 'revoke'])->name('pairing.revoke');
     });
 });
+
+// =========================================================================
+// AGENT API — server-to-server (Bearer token), dipakai aplikasi eksternal
+// =========================================================================
+Route::prefix('api/v1/agent')
+    ->middleware(['agent.token', 'throttle:120,1'])
+    ->group(function () {
+        Route::post('/chat', [AgentApiController::class, 'chat'])->name('api.agent.chat');
+        Route::get('/stream/{run}', [AgentApiController::class, 'stream'])->name('api.agent.stream');
+        Route::get('/runs/{run}', [AgentApiController::class, 'runStatus'])->name('api.agent.run');
+        Route::get('/health', [AgentApiController::class, 'health'])->name('api.agent.health');
+    });
 
 // Fast lightweight public fallback for unhandled /api/* (prevents queue buildup on unknown routes)
 Route::any('/api/{any}', function () {

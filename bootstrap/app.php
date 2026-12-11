@@ -16,6 +16,7 @@ return Application::configure(basePath: dirname(__DIR__))
         ]);
         $middleware->alias([
             'role' => \App\Http\Middleware\EnsureRole::class,
+            'agent.token' => \App\Http\Middleware\EnsureAgentToken::class,
         ]);
         $middleware->validateCsrfTokens(except: [
             'monitoring/test-api',

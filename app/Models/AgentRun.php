@@ -1,0 +1,24 @@
+<?php
+
+namespace App\Models;
+
+use Illuminate\Database\Eloquent\Model;
+
+class AgentRun extends Model
+{
+    protected $table = 'global.agent_runs';
+
+    protected $fillable = [
+        'token_id', 'project', 'profile', 'session_id', 'prompt', 'status',
+        'exit_code', 'duration_ms', 'output_file', 'output_excerpt', 'finished_at',
+    ];
+
+    protected function casts(): array
+    {
+        return [
+            'finished_at' => 'datetime',
+            'exit_code' => 'integer',
+            'duration_ms' => 'integer',
+        ];
+    }
+}
