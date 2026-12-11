@@ -31,4 +31,9 @@ return [
     'stream_max_seconds' => (int) env('AGENT_API_STREAM_MAX', 900),
     'webhook_secret' => env('AGENT_API_WEBHOOK_SECRET', ''),
     'webhook_timeout' => (int) env('AGENT_API_WEBHOOK_TIMEOUT', 15),
+
+    // Hard approval gate (pre-tool hook Hermes)
+    'gate_token' => env('AGENT_GATE_TOKEN', ''),
+    'gate_url' => env('AGENT_GATE_URL', 'http://assist.richz.id/api/v1/agent/internal'),
+    'gate_wait_seconds' => (int) env('AGENT_GATE_WAIT', 600),
 ];

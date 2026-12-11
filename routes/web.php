@@ -181,7 +181,17 @@ Route::prefix('api/v1/agent')
         Route::get('/stream/{run}', [AgentApiController::class, 'stream'])->name('api.agent.stream');
         Route::get('/runs/{run}', [AgentApiController::class, 'runStatus'])->name('api.agent.run');
         Route::post('/runs/{run}/approve', [AgentApiController::class, 'approve'])->name('api.agent.approve');
+        Route::get('/runs/{run}/approvals', [\App\Http\Controllers\Api\AgentApprovalController::class, 'index'])->name('api.agent.approvals');
         Route::get('/health', [AgentApiController::class, 'health'])->name('api.agent.health');
+    });
+
+// Internal: dipakai pre-tool hook Hermes (auth X-Gate-Token, bukan agent token)
+Route::prefix('api/v1/agent/internal')
+    ->group(function () {
+        Route::post('/approvals/request', [\App\Http\Controllers\Api\AgentApprovalController::class, 'request'])
+            ->name('api.agent.internal.approval.request');
+        Route::get('/approvals/{approval}', [\App\Http\Controllers\Api\AgentApprovalController::class, 'status'])
+            ->name('api.agent.internal.approval.status');
     });
 
 // Fast lightweight public fallback for unhandled /api/* (prevents queue buildup on unknown routes)

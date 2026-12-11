@@ -95,10 +95,19 @@ class AgentRunnerService
             $args[] = escapeshellarg($sessionId);
         }
 
+        $gateEnv = sprintf(
+            'AGENT_RUN_ID=%d AGENT_GATE_URL=%s AGENT_GATE_TOKEN=%s AGENT_GATE_WAIT=%d HERMES_ACCEPT_HOOKS=1',
+            $run->id,
+            escapeshellarg((string) config('agent_api.gate_url')),
+            escapeshellarg((string) config('agent_api.gate_token')),
+            (int) config('agent_api.gate_wait_seconds', 600),
+        );
+
         $inner = sprintf(
-            'cd %s && HERMES_HOME=%s %s; code=$?; printf "\n__AGENT_EXIT__:%%s\n" "$code"; printf "__AGENT_DONE__\n"',
+            'cd %s && HERMES_HOME=%s %s %s; code=$?; printf "\n__AGENT_EXIT__:%%s\n" "$code"; printf "__AGENT_DONE__\n"',
             escapeshellarg($real),
             escapeshellarg($home),
+            $gateEnv,
             implode(' ', $args),
         );
 
@@ -132,7 +141,7 @@ class AgentRunnerService
             $started = microtime(true);
             $offset = 0;
             $buffer = '';
-            $state = ['session_id' => $run->session_id, 'files' => [], 'turns' => 0, 'response' => ''];
+            $state = ['session_id' => $run->session_id, 'files' => [], 'turns' => 0, 'response' => '', 'approvals' => []];
 
             $this->sse('start', ['run_id' => $run->id, 'project' => $run->project, 'profile' => $run->profile]);
 
@@ -183,6 +192,30 @@ class AgentRunnerService
                     $this->sse('error', ['run_id' => $run->id, 'status' => 'failed', 'error' => 'stream_timeout']);
 
                     return;
+                }
+
+                // Approval gate: kirim event begitu ada aksi berisiko menunggu keputusan.
+                $pending = \App\Models\AgentApproval::query()
+                    ->where('run_id', $run->id)
+                    ->where('status', 'pending')
+                    ->orderBy('id')
+                    ->get();
+
+                foreach ($pending as $approval) {
+                    if (isset($state['approvals'][$approval->id])) {
+                        continue;
+                    }
+                    $state['approvals'][$approval->id] = true;
+
+                    $this->sse('approval_required', [
+                        'type' => 'approval_required',
+                        'approval_id' => $approval->id,
+                        'run_id' => $run->id,
+                        'action' => $approval->action,
+                        'tool' => $approval->tool,
+                        'reason' => $approval->reason,
+                        'payload' => $approval->payload ?? (object) [],
+                    ]);
                 }
 
                 usleep($pollMs * 1000);
@@ -348,6 +381,11 @@ class AgentRunnerService
             'output_excerpt' => $excerpt,
             'finished_at' => now(),
         ])->save();
+
+        \App\Models\AgentApproval::query()
+            ->where('run_id', $run->id)
+            ->where('status', 'pending')
+            ->update(['status' => 'expired', 'decided_at' => now(), 'decision_reason' => 'run selesai']);
 
         $this->sendWebhook($run->refresh(), $run->status === 'completed' ? 'run.completed' : 'run.failed');
     }

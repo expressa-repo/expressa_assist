@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""Hermes shell hook: hard approval gate untuk Agent API Expressa Assist.
+
+Input (stdin JSON): {hook_event_name, tool_name, tool_input, session_id, cwd, extra}
+Exit 0 = izinkan, exit 2 = blokir (fail-closed).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+import time
+import urllib.request
+
+PATTERNS: list[tuple[str, str]] = [
+    (r"\bphp\s+artisan\s+migrate\b", "migrasi database (artisan migrate)"),
+    (r"\bphp\s+artisan\s+db:(wipe|seed|reset)\b", "reset/seed database"),
+    (r"\b(npx\s+)?prisma\s+migrate\b", "migrasi Prisma"),
+    (r"\b(ALTER|DROP|TRUNCATE)\s+TABLE\b", "perubahan schema (DDL)"),
+    (r"\bDROP\s+DATABASE\b", "hapus database"),
+    (r"\bUPDATE\s+[\w.\"]+\s+SET\b", "UPDATE massal"),
+    (r"\bDELETE\s+FROM\b", "DELETE data"),
+    (r"\brm\s+-rf?\b", "hapus rekursif (rm -rf)"),
+    (r"\bgit\s+push\b[^\n]*--force", "git push --force"),
+    (r"\bgit\s+push\b[^\n]*\s-f\b", "git push -f"),
+    (r"(>>?|tee|sed\s+-i|cp\s+\S+)\s*[^\s]*\.env\b", "menulis file .env"),
+    (r"\bchmod\s+777\b", "permission longgar (chmod 777)"),
+    (r"\bpg_dump\b|\bpsql\b", "akses database langsung (psql/pg_dump)"),
+]
+
+TOOLS = {"terminal", "execute_code", "shell", "bash"}
+
+
+def risky(command: str) -> str | None:
+    for pattern, label in PATTERNS:
+        if re.search(pattern, command, re.IGNORECASE):
+            return label
+    return None
+
+
+def post_json(url: str, token: str, payload: dict) -> dict | None:
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode(),
+        method="POST",
+        headers={"Content-Type": "application/json", "X-Gate-Token": token},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return json.loads(resp.read().decode())
+    except Exception:
+        return None
+
+
+def poll(url: str, token: str, approval_id: int, wait_seconds: int) -> str:
+    deadline = time.time() + max(30, wait_seconds)
+    while time.time() < deadline:
+        try:
+            req = urllib.request.Request(f"{url}/approvals/{approval_id}", headers={"X-Gate-Token": token})
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                status = str(json.loads(resp.read().decode()).get("status", "pending"))
+                if status in {"approved", "rejected", "expired"}:
+                    return status
+        except Exception:
+            pass
+        time.sleep(3)
+    return "expired"
+
+
+def block(message: str) -> None:
+    print(json.dumps({"action": "block", "message": message}))
+    sys.exit(2)
+
+
+def main() -> None:
+    try:
+        payload = json.load(sys.stdin)
+    except Exception:
+        sys.exit(0)
+
+    tool = str(payload.get("tool_name", ""))
+    tool_input = payload.get("tool_input") or {}
+    if tool not in TOOLS or not isinstance(tool_input, dict):
+        sys.exit(0)
+
+    command = str(tool_input.get("command") or tool_input.get("code") or "")
+    if not command.strip():
+        sys.exit(0)
+
+    reason = risky(command)
+    if reason is None:
+        sys.exit(0)
+
+    run_id = os.environ.get("AGENT_RUN_ID", "").strip()
+    gate_url = os.environ.get("AGENT_GATE_URL", "").strip().rstrip("/")
+    gate_token = os.environ.get("AGENT_GATE_TOKEN", "").strip()
+    wait_seconds = int(os.environ.get("AGENT_GATE_WAIT", "600") or "600")
+
+    if not run_id or not gate_url or not gate_token:
+        block(f"DITOLAK hard approval gate ({reason}): konteks API approval tidak tersedia (fail-closed).")
+
+    created = post_json(
+        f"{gate_url}/approvals/request",
+        gate_token,
+        {
+            "run_id": int(run_id),
+            "tool": tool,
+            "action": command[:2000],
+            "reason": reason,
+            "payload": {"cwd": payload.get("cwd") or os.getcwd()},
+        },
+    )
+    if not created or "approval_id" not in created:
+        block(f"DITOLAK hard approval gate ({reason}): API approval tidak dapat dihubungi (fail-closed).")
+
+    status = poll(gate_url, gate_token, int(created["approval_id"]), wait_seconds)
+    if status == "approved":
+        sys.exit(0)
+
+    block(
+        f"DITOLAK hard approval gate ({reason}). Status: {status}. "
+        f"approval_id={created['approval_id']} — setujui lewat Logbook/Agent API."
+    )
+
+
+if __name__ == "__main__":
+    main()
