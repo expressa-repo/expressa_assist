@@ -2,18 +2,31 @@
 
 namespace Tests\Feature;
 
-// use Illuminate\Foundation\Testing\RefreshDatabase;
 use Tests\TestCase;
 
 class ExampleTest extends TestCase
 {
     /**
-     * A basic test example.
+     * Root halaman selalu butuh login (dashboard Expressa Assist), jadi 302 ke /login.
      */
-    public function test_the_application_returns_a_successful_response(): void
+    public function test_root_redirects_guest_to_login(): void
     {
-        $response = $this->get('/');
+        $this->get('/')->assertRedirect('/login');
+    }
 
-        $response->assertStatus(200);
+    public function test_agent_api_requires_bearer_token(): void
+    {
+        $this->getJson('/api/v1/agent/health')
+            ->assertStatus(401)
+            ->assertJsonPath('error', 'missing_token');
+    }
+
+    public function test_internal_gate_endpoint_requires_gate_token(): void
+    {
+        $this->postJson('/api/v1/agent/internal/approvals/request', [
+            'run_id' => 1,
+            'tool' => 'terminal',
+            'action' => 'rm -rf /tmp/x',
+        ])->assertStatus(401)->assertJsonPath('error', 'invalid_gate_token');
     }
 }
