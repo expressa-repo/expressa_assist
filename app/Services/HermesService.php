@@ -1660,6 +1660,26 @@ class HermesService
     /**
      * Base URL provider default Hermes (custom provider) dari ~/.hermes/config.yaml.
      */
+
+    /**
+     * Nama model default Hermes dari config.yaml (untuk label di UI chat).
+     */
+    public function hermesDefaultModel(): string
+    {
+        $path = $this->hermesHome . DIRECTORY_SEPARATOR . 'config.yaml';
+        if (is_file($path) && class_exists(\Symfony\Component\Yaml\Yaml::class)) {
+            try {
+                $cfg = \Symfony\Component\Yaml\Yaml::parseFile($path);
+
+                return (string) ($cfg['model']['default'] ?? '');
+            } catch (\Throwable $e) {
+                // abaikan
+            }
+        }
+
+        return '';
+    }
+
     public function hermesDefaultBaseUrl(): string
     {
         $path = $this->hermesHome . DIRECTORY_SEPARATOR . 'config.yaml';
@@ -1678,9 +1698,130 @@ class HermesService
         return 'https://api.river.ai/v1';
     }
 
+
+    /**
+     * Jalankan chat lewat Hermes agent CLI (model custom + tools), seperti /status di Telegram.
+     *
+     * @return array<string, mixed>|null  null bila gagal (agar pemanggil memakai fallback provider)
+     */
+    public function executeChatViaHermesAgent(string $message, ?string $sessionId, string $profile): ?array
+    {
+        $bin = (string) config('assist.hermes_bin');
+        $home = (string) config('assist.hermes_home');
+
+        if (! is_file($bin)) {
+            Log::warning('Hermes chat: binary tidak ditemukan', ['bin' => $bin]);
+
+            return null;
+        }
+
+        $cmd = [
+            $bin,
+            '-p', $profile,
+            'chat',
+            '-q', $message,
+            '-Q',
+            '--max-turns', (string) config('assist.chat_max_turns', 8),
+            '--run-budget', (string) config('assist.chat_run_budget', 180),
+        ];
+
+        if (is_string($sessionId) && preg_match('/^\d{8}_\d{6}_[a-z0-9]+$/i', $sessionId) === 1) {
+            $cmd[] = '--resume';
+            $cmd[] = $sessionId;
+        }
+
+        try {
+            $baseEnv = [];
+            foreach (array_merge($_SERVER, $_ENV) as $k => $v) {
+                if (is_string($k) && is_scalar($v)) {
+                    $baseEnv[$k] = (string) $v;
+                }
+            }
+
+            $env = array_merge($baseEnv, [
+                'HOME' => '/home/expressa',
+                'HERMES_HOME' => $home,
+                'PATH' => '/home/expressa/.local/bin:/home/expressa/.hermes/tools/node-26.7.0-linux-x64/bin:/usr/local/bin:/usr/bin:/bin',
+                'TERM' => 'dumb',
+            ]);
+
+            $process = new \Symfony\Component\Process\Process($cmd, '/home/expressa', $env);
+            $process->setTimeout((float) config('assist.chat_timeout', 240));
+            $process->run();
+
+            $output = $this->cleanAgentOutput($process->getOutput());
+            $errorOutput = trim($process->getErrorOutput());
+
+            if (! $process->isSuccessful() && $output === '') {
+                Log::warning('Hermes chat CLI gagal', [
+                    'profile' => $profile,
+                    'exit' => $process->getExitCode(),
+                    'stderr' => mb_substr($errorOutput, 0, 500),
+                ]);
+
+                return null;
+            }
+
+            $newSession = $sessionId;
+            $combinedOutput = $process->getOutput()."\n".$process->getErrorOutput();
+            if (preg_match('/session_id:\s*([0-9]{8}_[0-9]{6}_[a-z0-9]+)/i', $combinedOutput, $m) === 1) {
+                $newSession = $m[1];
+            }
+
+            $reply = $this->stripSessionLine($output);
+
+            if ($reply === '') {
+                return null;
+            }
+
+            return [
+                'success' => true,
+                'reply' => $reply,
+                'session_id' => $newSession,
+                'profile' => $profile,
+                'provider' => 'hermes-agent',
+                'model' => $this->hermesDefaultModel() ?: 'hermes default',
+                'safe_mode' => false,
+            ];
+        } catch (\Throwable $e) {
+            Log::warning('Hermes chat CLI exception: '.$e->getMessage(), ['profile' => $profile]);
+
+            return null;
+        }
+    }
+
+    protected function cleanAgentOutput(string $output): string
+    {
+        // buang escape ANSI dan spinner
+        $clean = preg_replace('/\x1b\[[0-9;?]*[ -\/]*[@-~]/', '', $output) ?? $output;
+
+        return trim($clean);
+    }
+
+    protected function stripSessionLine(string $output): string
+    {
+        $lines = preg_split('/\R/', $output) ?: [];
+        $filtered = array_filter($lines, static function (string $line): bool {
+            $t = trim($line);
+
+            return $t !== '' && ! preg_match('/^session_id:/i', $t);
+        });
+
+        return trim(implode("\n", $filtered));
+    }
+
     public function executeChatMessage(string $message, ?string $sessionId = null, ?string $profile = 'default'): array
     {
         $profile = $profile ?: 'default';
+
+        // Jalur utama: Hermes agent (sama seperti perintah /status di Telegram).
+        if (config('assist.chat_driver', 'hermes') === 'hermes') {
+            $agentResult = $this->executeChatViaHermesAgent($message, $sessionId, $profile);
+            if ($agentResult !== null) {
+                return $agentResult;
+            }
+        }
+
         $sessionId = $sessionId ?: 'sess_' . substr(md5(uniqid((string) mt_rand(), true)), 0, 12);
 
         // 1. Prepare Profile Persona & System Instructions
