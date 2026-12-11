@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Models\ChatMessage;
 use App\Services\HermesService;
 use Inertia\Inertia;
 use Illuminate\Http\Request;
@@ -20,6 +21,18 @@ class ChatController extends Controller
         $profile = $request->query('profile', 'default');
         $modelInfo = $this->hermes->getModelInfo($profile);
         $sessions = $this->hermes->getSessions();
+
+        // Gabungkan sesi yang tercatat di DB Assist (chat via agent CLI) agar muncul di sidebar.
+        $dbSessions = ChatMessage::sessionList(30);
+        $byId = [];
+        foreach ($sessions as $session) {
+            $byId[$session['id']] = $session;
+        }
+        foreach ($dbSessions as $session) {
+            $byId[$session['id']] = array_merge($byId[$session['id']] ?? [], $session);
+        }
+        $sessions = array_values($byId);
+        usort($sessions, fn ($a, $b) => strcmp((string) ($b['startTime'] ?? ''), (string) ($a['startTime'] ?? '')));
 
         $profiles = array_merge([['name' => 'default', 'path' => '']], $this->hermes->getProfiles());
         $uniqueProfiles = [];
@@ -46,12 +59,43 @@ class ChatController extends Controller
         }
 
         $res = $this->hermes->executeChatMessage($message, $sessionId, $profile);
+
+        $storedSessionId = (string) ($res['session_id'] ?? $sessionId ?? '');
+        if ($storedSessionId !== '') {
+            ChatMessage::query()->insert([
+                [
+                    'session_id' => $storedSessionId,
+                    'profile' => $profile,
+                    'role' => 'user',
+                    'content' => $message,
+                    'user_id' => $request->user()?->id,
+                    'created_at' => now(),
+                ],
+                [
+                    'session_id' => $storedSessionId,
+                    'profile' => $profile,
+                    'role' => 'assistant',
+                    'content' => (string) ($res['reply'] ?? ''),
+                    'user_id' => null,
+                    'created_at' => now(),
+                ],
+            ]);
+        }
+
         return response()->json($res);
     }
 
     public function getSessionMessages(Request $request, string $id)
     {
+        // Riwayat utama dari DB Assist; fallback ke state Hermes bila belum tersimpan.
+        $stored = ChatMessage::history($id);
+        if (! empty($stored)) {
+            return response()->json(['messages' => $stored, 'source' => 'db']);
+        }
+
         $detail = $this->hermes->getSessionDetail($id);
-        return response()->json($detail ?? ['messages' => []]);
+        $detail['source'] = 'hermes';
+
+        return response()->json($detail ?? ['messages' => [], 'source' => 'none']);
     }
 }
