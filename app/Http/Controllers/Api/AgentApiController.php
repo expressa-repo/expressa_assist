@@ -31,6 +31,11 @@ class AgentApiController extends Controller
             'run_budget' => ['nullable', 'integer', 'min:30', 'max:3600'],
             'callback_url' => ['nullable', 'url', 'max:500'],
             'metadata' => ['nullable', 'array'],
+            'attachments' => ['nullable', 'array', 'max:5'],
+            'attachments.*.name' => ['required_with:attachments', 'string', 'max:120'],
+            'attachments.*.mime_type' => ['nullable', 'string', 'max:80'],
+            'attachments.*.url' => ['nullable', 'url', 'max:500'],
+            'attachments.*.base64' => ['nullable', 'string'],
         ]);
 
         /** @var AgentApiToken $token */
@@ -92,6 +97,9 @@ class AgentApiController extends Controller
             'exit_code' => $agentRun->exit_code,
             'turns_used' => $agentRun->turns_used,
             'files_changed' => $agentRun->files_changed ?? [],
+            'diff_stat' => $agentRun->diff_stat,
+            'branch' => $agentRun->branch,
+            'attachments' => $agentRun->attachments ?? [],
             'metadata' => $agentRun->metadata ?? (object) [],
             'duration_ms' => $agentRun->duration_ms,
             'finished_at' => $agentRun->finished_at?->toIso8601String(),
@@ -128,7 +136,7 @@ class AgentApiController extends Controller
 
     /**
      * POST /api/v1/agent/runs/{run}/approve
-     * Placeholder kontrak: keputusan approval hard-gate (fase berikutnya).
+     * Menyetujui / menolak aksi berisiko yang ditahan hard gate.
      */
     public function approve(Request $request, int $run): JsonResponse
     {
@@ -141,17 +149,42 @@ class AgentApiController extends Controller
         }
 
         $payload = $request->validate([
-            'approval_id' => ['nullable', 'string', 'max:80'],
+            'approval_id' => ['required', 'integer'],
             'decision' => ['required', 'in:approve,reject'],
             'reason' => ['nullable', 'string', 'max:500'],
         ]);
 
+        $approval = \App\Models\AgentApproval::query()
+            ->where('id', $payload['approval_id'])
+            ->where('run_id', $agentRun->id)
+            ->first();
+
+        if ($approval === null) {
+            return response()->json(['error' => 'approval_not_found'], 404);
+        }
+
+        if ($approval->status !== 'pending') {
+            return response()->json([
+                'run_id' => $agentRun->id,
+                'approval_id' => $approval->id,
+                'status' => $approval->status,
+                'applied' => false,
+                'message' => 'Approval sudah diputuskan sebelumnya.',
+            ], 409);
+        }
+
+        $approval->forceFill([
+            'status' => $payload['decision'] === 'approve' ? 'approved' : 'rejected',
+            'decided_at' => now(),
+            'decided_by' => (string) ($token->name ?? 'api-token'),
+            'decision_reason' => $payload['reason'] ?? null,
+        ])->save();
+
         return response()->json([
             'run_id' => $agentRun->id,
-            'approval_id' => $payload['approval_id'] ?? null,
-            'decision' => $payload['decision'],
-            'applied' => false,
-            'message' => 'Hard approval gate belum aktif pada run ini (fase 2: plugin pre-tool hook).',
-        ], 501);
+            'approval_id' => $approval->id,
+            'status' => $approval->status,
+            'applied' => true,
+        ]);
     }
 }

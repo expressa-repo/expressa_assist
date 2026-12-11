@@ -36,4 +36,18 @@ return [
     'gate_token' => env('AGENT_GATE_TOKEN', ''),
     'gate_url' => env('AGENT_GATE_URL', 'http://assist.richz.id/api/v1/agent/internal'),
     'gate_wait_seconds' => (int) env('AGENT_GATE_WAIT', 600),
+
+    // Lampiran tasklist (screenshot) — signed URL diunduh gateway, atau base64 untuk file kecil.
+    'attachments' => [
+        'max_files' => (int) env('AGENT_ATTACH_MAX_FILES', 5),
+        'max_bytes' => (int) env('AGENT_ATTACH_MAX_BYTES', 10 * 1024 * 1024),
+        'base64_max_bytes' => (int) env('AGENT_ATTACH_BASE64_MAX', 256 * 1024),
+        'download_timeout' => (int) env('AGENT_ATTACH_TIMEOUT', 20),
+    ],
+
+    // Isolasi git per task: none | branch
+    'git' => [
+        'isolation' => env('AGENT_GIT_ISOLATION', 'none'),
+        'branch_prefix' => env('AGENT_GIT_BRANCH_PREFIX', 'ai/task-'),
+    ],
 ];

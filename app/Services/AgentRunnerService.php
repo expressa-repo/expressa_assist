@@ -15,7 +15,7 @@ class AgentRunnerService
     /**
      * Mulai satu run agen Hermes di project yang diizinkan (detached, output ke file).
      *
-     * @param  array{project:string, prompt:string, session_id?:?string, profile?:?string, max_turns?:?int, run_budget?:?int, callback_url?:?string, metadata?:?array}  $input
+     * @param  array{project:string, prompt:string, session_id?:?string, profile?:?string, max_turns?:?int, run_budget?:?int, callback_url?:?string, metadata?:?array, attachments?:?array}  $input
      */
     public function start(AgentApiToken $token, array $input): AgentRun
     {
@@ -51,6 +51,15 @@ class AgentRunnerService
             throw new RuntimeException('metadata terlalu besar (maks 50 key).', 422);
         }
 
+        $attachments = $input['attachments'] ?? [];
+        if (! is_array($attachments)) {
+            throw new RuntimeException('attachments harus array.', 422);
+        }
+        $maxFiles = (int) config('agent_api.attachments.max_files', 5);
+        if (count($attachments) > $maxFiles) {
+            throw new RuntimeException("Maksimal {$maxFiles} lampiran per run.", 422);
+        }
+
         $profile = (string) ($input['profile'] ?? config('agent_api.default_profile', 'default'));
         $sessionId = ! empty($input['session_id']) ? (string) $input['session_id'] : null;
         $maxTurns = (int) ($input['max_turns'] ?? config('agent_api.max_turns', 12));
@@ -75,6 +84,18 @@ class AgentRunnerService
         $outputFile = $runDir.'/run-'.$run->id.'-'.Str::random(6).'.ndjson';
         $run->forceFill(['output_file' => $outputFile])->save();
 
+        $savedAttachments = $this->prepareAttachments($run, $attachments, $runDir);
+        $branch = $this->prepareBranch($run, $real);
+
+        $attachmentPrompt = '';
+        if ($savedAttachments !== []) {
+            $attachmentPrompt = "\n\nLampiran tasklist (file lokal di server, bisa dibaca dengan tool):\n";
+            foreach ($savedAttachments as $file) {
+                $attachmentPrompt .= '- '.$file['path'].' ('.$file['mime_type'].', '.$file['name'].")\n";
+            }
+            $attachmentPrompt .= "Gunakan lampiran ini bila relevan (mis. screenshot bug UI).\n";
+        }
+
         $bin = (string) config('agent_api.hermes_bin');
         $home = (string) config('agent_api.home');
 
@@ -86,7 +107,7 @@ class AgentRunnerService
             '--format', 'stream-json',
             '--max-turns', (string) max(1, min(60, $maxTurns)),
             '--run-budget', (string) max(30, min(3600, $budget)),
-            '-q', escapeshellarg($prompt),
+            '-q', escapeshellarg($prompt.$attachmentPrompt),
             '-Q',
         ];
 
@@ -118,6 +139,11 @@ class AgentRunnerService
         );
 
         $pid = (int) trim((string) shell_exec($command));
+
+        $run->forceFill([
+            'attachments' => $savedAttachments !== [] ? $savedAttachments : null,
+            'branch' => $branch,
+        ])->save();
 
         if ($pid <= 0) {
             $run->forceFill(['status' => 'failed', 'output_excerpt' => 'Gagal menjalankan proses agen.'])->save();
@@ -371,11 +397,14 @@ class AgentRunnerService
             $excerpt = mb_substr((string) file_get_contents($file), -4000);
         }
 
+        $diffStat = $this->gitDiffStat($run);
+
         $run->forceFill([
             'status' => $status !== '' ? $status : ($exitCode === 0 ? 'completed' : 'failed'),
             'exit_code' => $exitCode,
             'session_id' => $state['session_id'] ?? $run->session_id,
             'files_changed' => array_values(array_unique($state['files'] ?? [])),
+            'diff_stat' => $diffStat,
             'turns_used' => $state['turns'] ?? null,
             'duration_ms' => $run->created_at ? (int) abs($run->created_at->diffInMilliseconds(now())) : null,
             'output_excerpt' => $excerpt,
@@ -388,6 +417,143 @@ class AgentRunnerService
             ->update(['status' => 'expired', 'decided_at' => now(), 'decision_reason' => 'run selesai']);
 
         $this->sendWebhook($run->refresh(), $run->status === 'completed' ? 'run.completed' : 'run.failed');
+    }
+
+
+    /**
+     * Unduh / decode lampiran tasklist ke direktori run.
+     *
+     * @param  array<int, array<string, mixed>>  $attachments
+     * @return array<int, array<string, mixed>>
+     */
+    protected function prepareAttachments(AgentRun $run, array $attachments, string $runDir): array
+    {
+        if ($attachments === []) {
+            return [];
+        }
+
+        $dir = $runDir.'/run-'.$run->id.'-files';
+        if (! is_dir($dir) && ! @mkdir($dir, 0775, true) && ! is_dir($dir)) {
+            throw new RuntimeException('Tidak dapat membuat direktori lampiran.', 500);
+        }
+
+        $maxBytes = (int) config('agent_api.attachments.max_bytes', 10 * 1024 * 1024);
+        $base64Max = (int) config('agent_api.attachments.base64_max_bytes', 256 * 1024);
+        $timeout = (int) config('agent_api.attachments.download_timeout', 20);
+
+        $saved = [];
+
+        foreach ($attachments as $index => $item) {
+            if (! is_array($item)) {
+                continue;
+            }
+
+            $name = preg_replace('/[^A-Za-z0-9._-]+/', '_', (string) ($item['name'] ?? 'lampiran-'.$index)) ?: 'lampiran-'.$index;
+            $mime = (string) ($item['mime_type'] ?? 'application/octet-stream');
+            $bytes = null;
+
+            if (! empty($item['base64'])) {
+                $raw = (string) $item['base64'];
+                if (str_contains($raw, ',')) {
+                    $raw = substr($raw, strpos($raw, ',') + 1);
+                }
+                $decoded = base64_decode($raw, true);
+                if ($decoded === false || strlen($decoded) > $base64Max) {
+                    throw new RuntimeException('Lampiran base64 tidak valid atau melebihi batas.', 422);
+                }
+                $bytes = $decoded;
+            } elseif (! empty($item['url'])) {
+                $url = (string) $item['url'];
+                if (! $this->isSafeAttachmentUrl($url)) {
+                    throw new RuntimeException('URL lampiran harus https publik.', 422);
+                }
+                $response = Http::timeout($timeout)->get($url);
+                if (! $response->successful()) {
+                    throw new RuntimeException('Gagal mengunduh lampiran: HTTP '.$response->status(), 422);
+                }
+                $body = $response->body();
+                if (strlen($body) > $maxBytes) {
+                    throw new RuntimeException('Lampiran melebihi batas ukuran.', 422);
+                }
+                $bytes = $body;
+            }
+
+            if ($bytes === null) {
+                continue;
+            }
+
+            $path = $dir.'/'.$name;
+            file_put_contents($path, $bytes);
+
+            $saved[] = [
+                'name' => $name,
+                'mime_type' => $mime,
+                'path' => $path,
+                'size' => strlen($bytes),
+            ];
+        }
+
+        return $saved;
+    }
+
+    protected function isSafeAttachmentUrl(string $url): bool
+    {
+        if (! str_starts_with($url, 'https://')) {
+            return false;
+        }
+
+        $host = parse_url($url, PHP_URL_HOST);
+        if (! is_string($host) || $host === '') {
+            return false;
+        }
+
+        $ip = gethostbyname($host);
+        if (filter_var($ip, FILTER_VALIDATE_IP) === false) {
+            return false;
+        }
+
+        return (bool) filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE);
+    }
+
+    /**
+     * Buat branch isolasi per task (opsional, dikonfigurasi lewat agent_api.git.isolation).
+     */
+    protected function prepareBranch(AgentRun $run, string $projectPath): ?string
+    {
+        if ((string) config('agent_api.git.isolation', 'none') !== 'branch') {
+            return null;
+        }
+
+        if (! is_dir($projectPath.'/.git')) {
+            return null;
+        }
+
+        $dirty = trim((string) shell_exec('git -C '.escapeshellarg($projectPath).' status --porcelain 2>/dev/null'));
+        if ($dirty !== '') {
+            throw new RuntimeException('Working tree project tidak bersih — isolasi branch dibatalkan agar tidak menimpa perubahan manual.', 409);
+        }
+
+        $prefix = (string) config('agent_api.git.branch_prefix', 'ai/task-');
+        $branch = $prefix.'run-'.$run->id;
+
+        shell_exec('git -C '.escapeshellarg($projectPath).' checkout -b '.escapeshellarg($branch).' 2>&1');
+
+        return $branch;
+    }
+
+    protected function gitDiffStat(AgentRun $run): ?string
+    {
+        $projectPath = (string) (config('agent_api.projects.'.$run->project.'.path') ?? '');
+        if ($projectPath === '' || ! is_dir($projectPath.'/.git')) {
+            return null;
+        }
+
+        $stat = trim((string) shell_exec('git -C '.escapeshellarg($projectPath).' diff --stat 2>/dev/null'));
+        $status = trim((string) shell_exec('git -C '.escapeshellarg($projectPath).' status --porcelain 2>/dev/null'));
+
+        $out = trim($stat."\n".$status);
+
+        return $out === '' ? null : mb_substr($out, 0, 4000);
     }
 
     public function sendWebhook(AgentRun $run, string $event): void
@@ -405,6 +571,9 @@ class AgentRunnerService
             'turns_used' => $run->turns_used,
             'response' => mb_substr((string) ($run->output_excerpt ?? ''), -4000),
             'files_changed' => $run->files_changed ?? [],
+            'diff_stat' => $run->diff_stat,
+            'branch' => $run->branch,
+            'attachments' => $run->attachments ?? [],
             'error' => $run->status === 'failed' ? 'agent_run_failed' : null,
             'metadata' => $run->metadata ?? (object) [],
             'finished_at' => $run->finished_at?->toIso8601String(),
