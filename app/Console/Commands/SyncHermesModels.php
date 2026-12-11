@@ -33,8 +33,11 @@ class SyncHermesModels extends Command
                 'name' => $default,
                 'model_key' => $default,
                 'provider' => 'hermes-default',
-                'base_url' => null,
-                'api_key_env' => null,
+                'base_url' => $config['model']['base_url'] ?? null,
+                'api_key_env' => $config['model']['api_key_env']
+                    ?? (isset($config['model']['base_url']) && str_contains((string) $config['model']['base_url'], 'river.ai')
+                        ? 'HERMES_CUSTOM_API_RIVER_AI_API_KEY'
+                        : null),
                 'description' => 'Model default Hermes (config.yaml model.default)',
             ];
         }

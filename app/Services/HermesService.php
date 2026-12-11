@@ -159,25 +159,111 @@ class HermesService
                 if ($dir === '.' || $dir === '..') continue;
                 $profilePath = $profilesDir . DIRECTORY_SEPARATOR . $dir;
                 if (is_dir($profilePath)) {
-                    $configPath = $profilePath . DIRECTORY_SEPARATOR . 'config.yaml';
-                    $soulPath = $profilePath . DIRECTORY_SEPARATOR . 'SOUL.md';
-                    
-                    $config = file_exists($configPath) ? (Yaml::parseFile($configPath) ?? []) : [];
-                    $soul = file_exists($soulPath) ? file_get_contents($soulPath) : '';
-
-                    $profiles[] = [
-                        'name' => $dir,
-                        'path' => $profilePath,
-                        'config' => $config,
-                        'soul_preview' => mb_substr($soul, 0, 150) . '...',
-                        'cwd' => $config['terminal']['cwd'] ?? null,
-                        'model' => $config['model']['default'] ?? null,
-                    ];
+                    $profiles[] = $this->buildProfileSummary($dir, $profilePath);
                 }
             }
         }
 
+        // Instalasi single-profile (mis. di server Linux): tidak ada folder
+        // "profiles/" karena profil default tinggal langsung di HERMES_HOME.
+        if (empty($profiles)) {
+            $profiles[] = $this->buildProfileSummary($this->defaultProfileName(), $this->hermesHome);
+        }
+
         return $profiles;
+    }
+
+    /**
+     * Nama profil yang aktif bila instalasi tidak memakai folder profiles/.
+     */
+    public function defaultProfileName(): string
+    {
+        return (string) (\App\Models\SystemSetting::get('default_profile', env('HERMES_PROFILE', 'default')) ?: 'default');
+    }
+
+    /**
+     * Apakah aplikasi berjalan di Windows.
+     */
+    public function isWindows(): bool
+    {
+        return DIRECTORY_SEPARATOR === '\\';
+    }
+
+    /**
+     * Lokasi binary Hermes untuk OS saat ini.
+     */
+    public function hermesBinPath(): string
+    {
+        $configured = \App\Models\SystemSetting::get('hermes_bin_path');
+        if ($configured && !$this->isWindows() && str_contains($configured, '\\') && !str_contains($configured, '/')) {
+            return (string) env('HERMES_BIN', 'hermes');
+        }
+        if ($configured) {
+            return $configured;
+        }
+        return $this->isWindows()
+            ? $this->hermesHome . '\\bin\\hermes.exe'
+            : (string) env('HERMES_BIN', 'hermes');
+    }
+
+    /**
+     * Lokasi berkas log gateway.
+     */
+    public function gatewayLogPath(): string
+    {
+        $candidates = [
+            $this->hermesHome . DIRECTORY_SEPARATOR . 'logs' . DIRECTORY_SEPARATOR . 'gateway.log',
+            $this->hermesHome . DIRECTORY_SEPARATOR . 'gateway.log',
+        ];
+        foreach ($candidates as $path) {
+            if (file_exists($path)) {
+                return $path;
+            }
+        }
+        return $candidates[0];
+    }
+
+    /**
+     * Konversi timestamp SQLite (unix seconds / teks ISO) ke ISO-8601.
+     */
+    protected function sqliteTimeToIso($value): string
+    {
+        if ($value === null || $value === '') {
+            return now()->toIso8601String();
+        }
+        if (is_numeric($value)) {
+            return \Illuminate\Support\Carbon::createFromTimestamp((int) $value)->toIso8601String();
+        }
+        try {
+            return \Illuminate\Support\Carbon::parse((string) $value)->toIso8601String();
+        } catch (\Throwable $e) {
+            return now()->toIso8601String();
+        }
+    }
+
+    /**
+     * Ringkasan satu profil untuk daftar.
+     */
+    protected function buildProfileSummary(string $name, string $path): array
+    {
+        $configPath = $path . DIRECTORY_SEPARATOR . 'config.yaml';
+        $soulPath = $path . DIRECTORY_SEPARATOR . 'SOUL.md';
+
+        try {
+            $config = file_exists($configPath) ? (Yaml::parseFile($configPath) ?? []) : [];
+        } catch (\Throwable $e) {
+            $config = [];
+        }
+        $soul = file_exists($soulPath) ? (string) file_get_contents($soulPath) : '';
+
+        return [
+            'name' => $name,
+            'path' => $path,
+            'config' => $config,
+            'soul_preview' => mb_substr($soul, 0, 150) . '...',
+            'cwd' => $config['terminal']['cwd'] ?? null,
+            'model' => $config['model']['default'] ?? null,
+        ];
     }
 
     /**
@@ -187,7 +273,12 @@ class HermesService
     {
         $profileDir = $this->hermesHome . DIRECTORY_SEPARATOR . 'profiles' . DIRECTORY_SEPARATOR . $name;
         if (!is_dir($profileDir)) {
-            return null;
+            // Profil default pada instalasi single-profile tinggal di HERMES_HOME.
+            if ($name === $this->defaultProfileName() || $name === 'default') {
+                $profileDir = $this->hermesHome;
+            } else {
+                return null;
+            }
         }
 
         $configPath = $profileDir . DIRECTORY_SEPARATOR . 'config.yaml';
@@ -234,22 +325,29 @@ class HermesService
      */
     public function getGatewayStatus(): array
     {
-        $cmd = 'powershell.exe -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like \'*gateway run*\' } | Select-Object ProcessId, CommandLine, CreationDate"';
-        $output = shell_exec($cmd);
-
         $isRunning = false;
         $pid = null;
 
-        if (!empty($output) && preg_match('/(\d+)/', $output, $matches)) {
-            $isRunning = true;
-            $pid = (int) $matches[1];
+        if ($this->isWindows()) {
+            $cmd = 'powershell.exe -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like \'*gateway run*\' } | Select-Object ProcessId, CommandLine, CreationDate"';
+            $output = (string) shell_exec($cmd);
+            if (!empty($output) && preg_match('/(\d+)/', $output, $matches)) {
+                $isRunning = true;
+                $pid = (int) $matches[1];
+            }
+        } else {
+            $output = (string) shell_exec("pgrep -f 'gateway run' 2>/dev/null | head -1");
+            if (preg_match('/(\d+)/', $output, $matches)) {
+                $pid = (int) $matches[1];
+                $isRunning = true;
+            }
         }
 
         return [
             'running' => $isRunning,
             'pid' => $pid,
             'status' => $isRunning ? 'ONLINE' : 'STOPPED',
-            'hermes_bin' => $this->hermesHome . '\\bin\\hermes.exe',
+            'hermes_bin' => $this->hermesBinPath(),
             'checked_at' => now()->toIso8601String(),
         ];
     }
@@ -264,14 +362,20 @@ class HermesService
             return true;
         }
 
-        $logPath = $this->hermesHome . '\\gateway.log';
-        $binPath = $this->hermesHome . '\\bin\\hermes.exe';
+        $logPath = $this->gatewayLogPath();
+        $binPath = $this->hermesBinPath();
 
-        $psScript = "Start-Process -FilePath '{$binPath}' -ArgumentList 'gateway run' -RedirectStandardOutput '{$logPath}' -RedirectStandardError '{$logPath}' -WindowStyle Hidden";
-        $cmd = "powershell.exe -NoProfile -Command \"{$psScript}\"";
-        pclose(popen("start /B {$cmd}", "r"));
+        if ($this->isWindows()) {
+            $psScript = "Start-Process -FilePath '{$binPath}' -ArgumentList 'gateway run' -RedirectStandardOutput '{$logPath}' -RedirectStandardError '{$logPath}' -WindowStyle Hidden";
+            $cmd = "powershell.exe -NoProfile -Command \"{$psScript}\"";
+            pclose(popen("start /B {$cmd}", "r"));
+        } else {
+            // Linux: jalankan gateway sebagai proses latar yang terlepas dari PHP-FPM.
+            $cmd = sprintf('setsid nohup %s gateway run >> %s 2>&1 < /dev/null &', escapeshellarg($binPath), escapeshellarg($logPath));
+            shell_exec($cmd);
+        }
 
-        sleep(1);
+        sleep(2);
         return true;
     }
 
@@ -285,8 +389,14 @@ class HermesService
             return true;
         }
 
-        $pid = $status['pid'];
-        exec("taskkill /F /PID {$pid} /T");
+        $pid = (int) $status['pid'];
+        if ($this->isWindows()) {
+            exec("taskkill /F /PID {$pid} /T");
+        } else {
+            exec("kill -TERM {$pid} 2>/dev/null");
+            usleep(500000);
+            exec("pgrep -f 'gateway run' >/dev/null 2>&1 && kill -KILL {$pid} 2>/dev/null");
+        }
         return true;
     }
 
@@ -305,7 +415,7 @@ class HermesService
      */
     public function getRecentLogs(int $lines = 100): array
     {
-        $logPath = $this->hermesHome . '\\gateway.log';
+        $logPath = $this->gatewayLogPath();
         if (!file_exists($logPath)) {
             return ['Belum ada file log gateway.'];
         }
@@ -491,7 +601,7 @@ class HermesService
                 $tables = $stmt->fetchAll(\PDO::FETCH_COLUMN);
 
                 if (in_array('sessions', $tables)) {
-                    $rows = $db->query("SELECT * FROM sessions ORDER BY created_at DESC LIMIT 50")->fetchAll();
+                    $rows = $db->query("SELECT * FROM sessions ORDER BY COALESCE(last_activity_at, started_at) DESC LIMIT 50")->fetchAll();
                     foreach ($rows as $row) {
                         $id = $row['id'] ?? ($row['session_id'] ?? null);
                         if (!$id) continue;
@@ -503,9 +613,9 @@ class HermesService
                                 'title' => $row['title'] ?? ($row['display_name'] ?? "Session " . substr($id, 0, 8)),
                                 'platform' => $row['platform'] ?? 'cli',
                                 'model' => $row['model'] ?? 'gemini-3.6-flash',
-                                'startTime' => $row['created_at'] ?? now()->toIso8601String(),
-                                'created_at' => $row['created_at'] ?? now()->toIso8601String(),
-                                'updated_at' => $row['updated_at'] ?? ($row['created_at'] ?? now()->toIso8601String()),
+                                'startTime' => $this->sqliteTimeToIso($row['started_at'] ?? $row['created_at'] ?? null),
+                                'created_at' => $this->sqliteTimeToIso($row['started_at'] ?? $row['created_at'] ?? null),
+                                'updated_at' => $this->sqliteTimeToIso($row['last_activity_at'] ?? $row['updated_at'] ?? $row['started_at'] ?? $row['created_at'] ?? null),
                                 'messageCount' => (int) ($row['message_count'] ?? 0),
                                 'toolCallCount' => (int) ($row['tool_call_count'] ?? 0),
                                 'tokensInput' => (int) ($row['input_tokens'] ?? 0),
@@ -578,7 +688,7 @@ class HermesService
                     $tables = $stmt->fetchAll(\PDO::FETCH_COLUMN);
 
                     if (in_array('messages', $tables)) {
-                        $q = $db->prepare("SELECT * FROM messages WHERE session_id = :sid ORDER BY created_at ASC");
+                        $q = $db->prepare("SELECT * FROM messages WHERE session_id = :sid ORDER BY COALESCE(timestamp, 0) ASC");
                         $q->execute(['sid' => $id]);
                         $rows = $q->fetchAll();
 
@@ -1546,6 +1656,28 @@ class HermesService
     /**
      * Execute chat prompt directly via Secure AI Provider API (Safe Mode - No hermes.exe)
      */
+
+    /**
+     * Base URL provider default Hermes (custom provider) dari ~/.hermes/config.yaml.
+     */
+    public function hermesDefaultBaseUrl(): string
+    {
+        $path = $this->hermesHome . DIRECTORY_SEPARATOR . 'config.yaml';
+        if (is_file($path) && class_exists(\Symfony\Component\Yaml\Yaml::class)) {
+            try {
+                $cfg = \Symfony\Component\Yaml\Yaml::parseFile($path);
+                $url = (string) ($cfg['model']['base_url'] ?? $cfg['base_url'] ?? '');
+                if ($url !== '') {
+                    return rtrim($url, '/');
+                }
+            } catch (\Throwable $e) {
+                // abaikan, pakai fallback di bawah
+            }
+        }
+
+        return 'https://api.river.ai/v1';
+    }
+
     public function executeChatMessage(string $message, ?string $sessionId = null, ?string $profile = 'default'): array
     {
         $profile = $profile ?: 'default';
@@ -1689,6 +1821,47 @@ class HermesService
                 }
             } catch (\Throwable $e) {
                 Log::warning('OpenRouter API call failed: ' . $e->getMessage());
+            }
+        }
+
+        if (empty($reply) && $modelRecord && ! empty($modelRecord->base_url)) {
+            // Provider OpenAI-compatible (custom Hermes provider: river.ai, ai-v1.richz.id, dll).
+            $baseUrl = rtrim((string) $modelRecord->base_url, '/');
+            $keyName = (string) ($modelRecord->api_key_env ?: 'HERMES_CUSTOM_API_RIVER_AI_API_KEY');
+            $customKey = (string) ($envVars[$keyName] ?? env($keyName, ''));
+
+            if ($customKey !== '') {
+                try {
+                    $customResponse = Http::withHeaders([
+                        'Authorization' => 'Bearer ' . $customKey,
+                        'Content-Type' => 'application/json',
+                    ])
+                        ->timeout(60)
+                        ->post($baseUrl . '/chat/completions', [
+                            'model' => $targetModelKey,
+                            'messages' => [
+                                ['role' => 'system', 'content' => $systemPrompt],
+                                ['role' => 'user', 'content' => $message],
+                            ],
+                            'temperature' => 0.6,
+                            'max_tokens' => 1500,
+                        ]);
+
+                    if ($customResponse->successful()) {
+                        $reply = $customResponse->json('choices.0.message.content');
+                        $usedModel = $targetModelKey;
+                        $provider = $modelRecord->provider ?: 'custom';
+                    } else {
+                        Log::warning('Custom provider chat failed', [
+                            'status' => $customResponse->status(),
+                            'model' => $targetModelKey,
+                            'base_url' => $baseUrl,
+                            'body' => mb_substr((string) $customResponse->body(), 0, 300),
+                        ]);
+                    }
+                } catch (\Throwable $e) {
+                    Log::warning('Custom provider chat exception: ' . $e->getMessage());
+                }
             }
         }
 
