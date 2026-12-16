@@ -33,10 +33,14 @@ use App\Http\Controllers\Api\AgentRunController;
 // EXTERNAL AGENT RUNS API (BEARER TOKEN PROTECTED — LOGBOOK AI-QC / AGENT)
 // =========================================================================
 Route::get('/v1/health', [AgentRunController::class, 'health'])->name('api.v1.health');
-Route::post('/v1/runs', [AgentRunController::class, 'store'])->name('api.v1.runs.store');
-Route::get('/v1/runs/{runId}', [AgentRunController::class, 'show'])->name('api.v1.runs.show');
-Route::get('/v1/runs/{runId}/events', [AgentRunController::class, 'events'])->name('api.v1.runs.events');
-Route::get('/api/v1/agent/runs/{runId}', [AgentRunController::class, 'show'])->name('api.v1.agent.runs.show');
+
+// Jalur run AI-QC wajib Bearer token Agent API (fail-closed).
+Route::middleware('agent.token')->group(function () {
+    Route::post('/v1/runs', [AgentRunController::class, 'store'])->name('api.v1.runs.store');
+    Route::get('/v1/runs/{runId}', [AgentRunController::class, 'show'])->name('api.v1.runs.show');
+    Route::get('/v1/runs/{runId}/events', [AgentRunController::class, 'events'])->name('api.v1.runs.events');
+    Route::get('/api/v1/agent/runs/{runId}', [AgentRunController::class, 'show'])->name('api.v1.agent.runs.show');
+});
 
 // =========================================================================
 // PUBLIC AUTHENTICATION ROUTES (GUEST ONLY)
