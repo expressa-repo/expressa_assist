@@ -198,3 +198,11 @@ Route::prefix('api/v1/agent/internal')
 Route::any('/api/{any}', function () {
     return response()->json(['success' => false, 'message' => 'API endpoint not handled by Expressa Control Center'], 404);
 })->where('any', '.*');
+
+// OpenAI-compatible API untuk klien eksternal (Logbook Navbar AI / RBAC assistant).
+Route::middleware('agent.token')->group(function () {
+    Route::post('/v1/chat/completions', [\App\Http\Controllers\Api\OpenAiCompatController::class, 'chatCompletions'])
+        ->name('openai.chat');
+    Route::get('/v1/models', [\App\Http\Controllers\Api\OpenAiCompatController::class, 'models'])
+        ->name('openai.models');
+});

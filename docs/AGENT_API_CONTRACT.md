@@ -237,3 +237,75 @@ Kebijakan yang disepakati: agen **tidak** push ke `main`/`staging`, hasil review
 3. Implementasikan handler `POST /api/v1/agent/webhook` (idempoten per `run_id`).
 4. Implementasikan UI approval: tombol Approve/Reject memanggil `POST /runs/{id}/approve`.
 5. Uji: (a) run sukses tanpa approval, (b) run dengan `rm -rf` → mensyaratkan approval, (c) reject → agen tidak menjalankan perintah.
+
+---
+
+## 10. Endpoint OpenAI-Compatible (`/v1/chat/completions`)
+
+Dipakai **Logbook Navbar AI / RbacAiAssistantService** sebagai model `hermes-agent`.
+Auth: `Authorization: Bearer <token>` (token yang sama dengan Agent API, menu **Master → API & Integrasi → API Tokens**).
+
+```
+POST https://assist.richz.id/v1/chat/completions
+GET  https://assist.richz.id/v1/models
+```
+
+### Request
+
+```json
+{
+  "model": "hermes-agent",
+  "messages": [
+    { "role": "system", "content": "…instruksi RBAC + format MCP tool…" },
+    { "role": "user", "content": "Halo, tes koneksi." }
+  ],
+  "temperature": 0.3
+}
+```
+
+Vision (paste/upload gambar di AI Drawer):
+
+```json
+{
+  "messages": [{
+    "role": "user",
+    "content": [
+      { "type": "text", "text": "Gambar ini isinya apa?" },
+      { "type": "image_url", "image_url": { "url": "data:image/png;base64,…" } }
+    ]
+  }]
+}
+```
+
+### Response
+
+```json
+{
+  "id": "chatcmpl-…",
+  "object": "chat.completion",
+  "model": "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+  "choices": [{
+    "index": 0,
+    "message": { "role": "assistant", "content": "jawaban …" },
+    "finish_reason": "stop"
+  }],
+  "usage": { "prompt_tokens": 20, "completion_tokens": 3, "total_tokens": 23 }
+}
+```
+
+### Perilaku
+
+- **System prompt diteruskan apa adanya** (tidak ditimpa, tidak ditambah) — instruksi RBAC & format MCP tool di sisi Logbook tetap utuh.
+- Payload mengandung `image_url` → otomatis dirutekan ke **model vision** (`nvidia/NVIDIA-Nemotron-3.5-Super-VL-120B-A12B-NVFP4`), teks saja → model default (`deepseek-ai/DeepSeek-V4.1-Flash-1017`).
+- `stream: true` belum didukung → balasan `400` dengan pesan jelas.
+- Timeout upstream 45 detik; batas body 20 MB (PHP `post_max_size`).
+- Model yang tersedia di `/v1/models`: `hermes-agent`, `hermes-agent-vision`.
+
+### Hasil uji di server
+
+```
+teks   : 200, 1,47 s, jawaban "Dua" (model DeepSeek V4.1 Flash)
+vision : 200, 3,95 s, "Latar belakang warna merah polos" (auto-route ke Nemotron VL)
+body 8 MB : diterima (lokal) — batas Cloudflare untuk 8 MB+ masih perlu diuji dari sisi Logbook
+tanpa token: 401 {"error":"missing_token"}
+```
