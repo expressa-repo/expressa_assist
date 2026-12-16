@@ -151,8 +151,17 @@ class FileController extends Controller
             return response()->json(['success' => false, 'message' => 'Berkas tidak ditemukan.'], 404);
         }
 
-        // Limit preview size to 5MB
-        if (File::size($path) > 5 * 1024 * 1024) {
+        // Limit preview size to 5MB (akses ditolak harus 403, bukan 500)
+        try {
+            $size = File::size($path);
+        } catch (\Throwable $e) {
+            return response()->json([
+                'success' => false,
+                'message' => 'Berkas tidak dapat diakses (izin ditolak).'
+            ], 403);
+        }
+
+        if ($size > 5 * 1024 * 1024) {
             return response()->json([
                 'success' => false,
                 'message' => 'Ukuran berkas terlalu besar untuk pratinjau (> 5 MB).'
@@ -173,7 +182,14 @@ class FileController extends Controller
                 'content' => $content,
             ]);
         } catch (\Throwable $e) {
-            return response()->json(['success' => false, 'message' => 'Gagal membaca berkas: ' . $e->getMessage()], 500);
+            $msg = $e->getMessage();
+            if (stripos($msg, 'Permission denied') !== false) {
+                return response()->json([
+                    'success' => false,
+                    'message' => 'Berkas tidak dapat dibaca (izin ditolak).',
+                ], 403);
+            }
+            return response()->json(['success' => false, 'message' => 'Gagal membaca berkas: ' . $msg], 500);
         }
     }
 
